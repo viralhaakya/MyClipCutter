@@ -1,0 +1,565 @@
+name: Build APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Create project files
+        run: |
+          mkdir -p _proj && cd _proj
+          mkdir -p $(dirname 'app/build.gradle.kts')
+          cat > 'app/build.gradle.kts' <<'CCEOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.sandhu.clipcutter"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.sandhu.clipcutter"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.documentfile:documentfile:1.0.1")
+          }
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/AndroidManifest.xml')
+          cat > 'app/src/main/AndroidManifest.xml' <<'CCEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:label="@string/app_name"
+                  android:theme="@style/Theme.ClipCutter">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/java/com/sandhu/clipcutter/Cutter.kt')
+          cat > 'app/src/main/java/com/sandhu/clipcutter/Cutter.kt' <<'CCEOF'
+          package com.sandhu.clipcutter
+
+          import android.content.Context
+          import android.media.MediaCodec
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.media.MediaMetadataRetriever
+          import android.media.MediaMuxer
+          import android.net.Uri
+          import java.io.FileDescriptor
+          import java.nio.ByteBuffer
+
+          /** Lossless cutting (no re-encode): fast, same quality. Cuts start at the nearest earlier keyframe. */
+          object Cutter {
+
+              fun durationUs(ctx: Context, uri: Uri): Long {
+                  val r = MediaMetadataRetriever()
+                  try {
+                      r.setDataSource(ctx, uri)
+                      val ms = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                      return ms * 1000
+                  } finally {
+                      r.release()
+                  }
+              }
+
+              private fun rotation(ctx: Context, uri: Uri): Int {
+                  val r = MediaMetadataRetriever()
+                  try {
+                      r.setDataSource(ctx, uri)
+                      val d = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                      return if (d == 0 || d == 90 || d == 180 || d == 270) d else 0
+                  } finally {
+                      r.release()
+                  }
+              }
+
+              fun cut(
+                  ctx: Context,
+                  uri: Uri,
+                  out: FileDescriptor,
+                  startUs: Long,
+                  endUs: Long,
+                  isCancelled: () -> Boolean
+              ) {
+                  val rot = rotation(ctx, uri)
+                  val ex = MediaExtractor()
+                  ex.setDataSource(ctx, uri, null)
+                  val muxer = MediaMuxer(out, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                  var started = false
+                  try {
+                      var vTrack = -1
+                      var aTrack = -1
+                      for (i in 0 until ex.trackCount) {
+                          val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                          if (mime.startsWith("video/") && vTrack < 0) vTrack = i
+                          else if (mime.startsWith("audio/") && aTrack < 0) aTrack = i
+                      }
+                      if (vTrack < 0) throw IllegalStateException("No video track found")
+
+                      muxer.setOrientationHint(rot)
+                      val map = HashMap<Int, Int>()
+                      map[vTrack] = muxer.addTrack(ex.getTrackFormat(vTrack))
+                      if (aTrack >= 0) map[aTrack] = muxer.addTrack(ex.getTrackFormat(aTrack))
+
+                      ex.selectTrack(vTrack)
+                      ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                      val base = if (ex.sampleTime >= 0) ex.sampleTime else startUs
+                      if (aTrack >= 0) {
+                          ex.selectTrack(aTrack)
+                          ex.seekTo(base, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                      }
+
+                      muxer.start()
+                      started = true
+
+                      val buf = ByteBuffer.allocate(8 * 1024 * 1024)
+                      val info = MediaCodec.BufferInfo()
+                      while (true) {
+                          if (isCancelled()) throw InterruptedException()
+                          val t = ex.sampleTime
+                          if (t < 0 || t >= endUs) break
+                          if (t < base) {
+                              ex.advance()
+                              continue
+                          }
+                          val track = ex.sampleTrackIndex
+                          buf.clear()
+                          val size = ex.readSampleData(buf, 0)
+                          if (size < 0) break
+                          val flags =
+                              if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                          info.set(0, size, t - base, flags)
+                          muxer.writeSampleData(map[track]!!, buf, info)
+                          ex.advance()
+                      }
+                  } finally {
+                      try { if (started) muxer.stop() } catch (_: Exception) {}
+                      try { muxer.release() } catch (_: Exception) {}
+                      ex.release()
+                  }
+              }
+          }
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/java/com/sandhu/clipcutter/MainActivity.kt')
+          cat > 'app/src/main/java/com/sandhu/clipcutter/MainActivity.kt' <<'CCEOF'
+          package com.sandhu.clipcutter
+
+          import android.content.Intent
+          import android.os.Bundle
+          import android.os.SystemClock
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ProgressBar
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.net.toUri
+          import androidx.documentfile.provider.DocumentFile
+          import com.google.android.material.button.MaterialButtonToggleGroup
+          import java.text.SimpleDateFormat
+          import java.util.Date
+          import java.util.Locale
+          import kotlin.math.ceil
+          import kotlin.math.min
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var btnVideos: Button
+              private lateinit var btnFolder: Button
+              private lateinit var btnStart: Button
+              private lateinit var btnCancel: Button
+              private lateinit var etDuration: EditText
+              private lateinit var etName: EditText
+              private lateinit var toggleUnit: MaterialButtonToggleGroup
+              private lateinit var progress: ProgressBar
+              private lateinit var tvStatus: TextView
+
+              private var videos: List<android.net.Uri> = emptyList()
+              private var outTree: android.net.Uri? = null
+              @Volatile private var cancelled = false
+              private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
+
+              private val pickVideos =
+                  registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { list ->
+                      if (list.isNotEmpty()) {
+                          list.forEach {
+                              try {
+                                  contentResolver.takePersistableUriPermission(it, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                              } catch (_: Exception) {}
+                          }
+                          videos = list
+                          btnVideos.text = "Select videos  (${list.size} selected)"
+                      }
+                  }
+
+              private val pickFolder =
+                  registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+                      if (uri != null) {
+                          contentResolver.takePersistableUriPermission(
+                              uri,
+                              Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                          )
+                          setFolder(uri)
+                      }
+                  }
+
+              private fun setFolder(uri: android.net.Uri) {
+                  outTree = uri
+                  prefs.edit().putString("tree", uri.toString()).apply()
+                  btnFolder.text = "Output folder: " + (DocumentFile.fromTreeUri(this, uri)?.name ?: "selected")
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  btnVideos = findViewById(R.id.btnVideos)
+                  btnFolder = findViewById(R.id.btnFolder)
+                  btnStart = findViewById(R.id.btnStart)
+                  btnCancel = findViewById(R.id.btnCancel)
+                  etDuration = findViewById(R.id.etDuration)
+                  etName = findViewById(R.id.etName)
+                  toggleUnit = findViewById(R.id.toggleUnit)
+                  progress = findViewById(R.id.progress)
+                  tvStatus = findViewById(R.id.tvStatus)
+
+                  etDuration.setText(prefs.getString("dur", "1"))
+                  etName.setText(prefs.getString("name", "Funny"))
+                  toggleUnit.check(if (prefs.getBoolean("min", true)) R.id.btnMin else R.id.btnSec)
+                  prefs.getString("tree", null)?.let { saved ->
+                      val u = saved.toUri()
+                      val ok = contentResolver.persistedUriPermissions.any { it.uri == u && it.isWritePermission }
+                      if (ok) setFolder(u)
+                  }
+
+                  btnVideos.setOnClickListener { pickVideos.launch(arrayOf("video/*")) }
+                  btnFolder.setOnClickListener { pickFolder.launch(null) }
+                  btnStart.setOnClickListener { start() }
+                  btnCancel.setOnClickListener { cancelled = true }
+              }
+
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun setBusy(b: Boolean) {
+                  btnStart.isEnabled = !b
+                  btnVideos.isEnabled = !b
+                  btnFolder.isEnabled = !b
+                  btnCancel.visibility = if (b) View.VISIBLE else View.GONE
+                  progress.visibility = if (b) View.VISIBLE else View.GONE
+              }
+
+              private fun fmt(ms: Long): String {
+                  val s = ms / 1000
+                  return "%d:%02d".format(s / 60, s % 60)
+              }
+
+              private fun start() {
+                  val vids = videos
+                  val tree = outTree
+                  if (vids.isEmpty()) { toast("Select videos first"); return }
+                  if (tree == null) { toast("Select output folder first"); return }
+                  val num = etDuration.text.toString().toDoubleOrNull()
+                  if (num == null || num <= 0) { toast("Enter a valid clip duration"); return }
+                  val isMin = toggleUnit.checkedButtonId == R.id.btnMin
+                  val clipUs = (num * (if (isMin) 60.0 else 1.0) * 1_000_000).toLong()
+                  val base = etName.text.toString().trim().ifEmpty { "Clip" }
+                      .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+
+                  prefs.edit().putString("dur", etDuration.text.toString())
+                      .putString("name", etName.text.toString()).putBoolean("min", isMin).apply()
+
+                  cancelled = false
+                  setBusy(true)
+                  progress.progress = 0
+                  tvStatus.text = "Starting..."
+                  window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+                  Thread {
+                      val t0 = SystemClock.elapsedRealtime()
+                      var current: DocumentFile? = null
+                      try {
+                          val ts = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(Date())
+                          val root = DocumentFile.fromTreeUri(this, tree) ?: error("Cannot open output folder")
+                          val dir = root.createDirectory("${base}_$ts") ?: error("Cannot create export folder")
+
+                          val durs = vids.map { Cutter.durationUs(this, it) }
+                          if (durs.any { it <= 0L }) error("Could not read a video's duration")
+                          val counts = durs.map { ceil(it.toDouble() / clipUs).toInt() }
+                          val total = counts.sum()
+                          var made = 0
+
+                          for ((vi, uri) in vids.withIndex()) {
+                              for (i in 0 until counts[vi]) {
+                                  if (cancelled) throw InterruptedException()
+                                  val s = i * clipUs
+                                  val e = min(s + clipUs, durs[vi])
+                                  val file = dir.createFile("video/mp4", "%s_%03d".format(base, made + 1))
+                                      ?: error("Cannot create output file")
+                                  current = file
+                                  contentResolver.openFileDescriptor(file.uri, "rw")!!.use { pfd ->
+                                      Cutter.cut(this, uri, pfd.fileDescriptor, s, e) { cancelled }
+                                  }
+                                  current = null
+                                  made++
+                                  val m = made
+                                  runOnUiThread {
+                                      progress.progress = m * 100 / total
+                                      tvStatus.text = "Cutting clips...  $m / $total\nElapsed: ${fmt(SystemClock.elapsedRealtime() - t0)}"
+                                  }
+                              }
+                          }
+                          runOnUiThread {
+                              tvStatus.text = "Done! Created $made clips\nFolder: ${dir.name}\nTime: ${fmt(SystemClock.elapsedRealtime() - t0)}"
+                          }
+                      } catch (e: InterruptedException) {
+                          current?.delete()
+                          runOnUiThread { tvStatus.text = "Cancelled" }
+                      } catch (e: Exception) {
+                          current?.delete()
+                          runOnUiThread { tvStatus.text = "Error: ${e.message}" }
+                      } finally {
+                          runOnUiThread {
+                              setBusy(false)
+                              window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                          }
+                      }
+                  }.start()
+              }
+          }
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/res/layout/activity_main.xml')
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'CCEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:fillViewport="true">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="vertical"
+                  android:padding="20dp">
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:text="Clip Cutter"
+                      android:textSize="30sp"
+                      android:textStyle="bold" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginBottom="20dp"
+                      android:text="Auto-split long videos. Unlimited." />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnVideos"
+                      android:layout_width="match_parent"
+                      android:layout_height="60dp"
+                      android:text="Select videos" />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnFolder"
+                      android:layout_width="match_parent"
+                      android:layout_height="60dp"
+                      android:layout_marginTop="10dp"
+                      android:text="Output folder" />
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:text="Clip duration"
+                      android:textStyle="bold" />
+
+                  <LinearLayout
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp"
+                      android:orientation="horizontal">
+
+                      <com.google.android.material.textfield.TextInputLayout
+                          style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                          android:layout_width="0dp"
+                          android:layout_height="wrap_content"
+                          android:layout_weight="1">
+
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/etDuration"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:inputType="numberDecimal"
+                              android:text="1" />
+                      </com.google.android.material.textfield.TextInputLayout>
+
+                      <com.google.android.material.button.MaterialButtonToggleGroup
+                          android:id="@+id/toggleUnit"
+                          android:layout_width="wrap_content"
+                          android:layout_height="56dp"
+                          android:layout_marginStart="10dp"
+                          app:checkedButton="@+id/btnMin"
+                          app:selectionRequired="true"
+                          app:singleSelection="true">
+
+                          <com.google.android.material.button.MaterialButton
+                              android:id="@+id/btnSec"
+                              style="?attr/materialButtonOutlinedStyle"
+                              android:layout_width="wrap_content"
+                              android:layout_height="match_parent"
+                              android:text="Sec" />
+
+                          <com.google.android.material.button.MaterialButton
+                              android:id="@+id/btnMin"
+                              style="?attr/materialButtonOutlinedStyle"
+                              android:layout_width="wrap_content"
+                              android:layout_height="match_parent"
+                              android:text="Min" />
+                      </com.google.android.material.button.MaterialButtonToggleGroup>
+                  </LinearLayout>
+
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="Base file name"
+                      android:textStyle="bold" />
+
+                  <com.google.android.material.textfield.TextInputLayout
+                      style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp">
+
+                      <com.google.android.material.textfield.TextInputEditText
+                          android:id="@+id/etName"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:inputType="text"
+                          android:text="Funny" />
+                  </com.google.android.material.textfield.TextInputLayout>
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnStart"
+                      android:layout_width="match_parent"
+                      android:layout_height="64dp"
+                      android:layout_marginTop="24dp"
+                      android:text="Start cutting" />
+
+                  <ProgressBar
+                      android:id="@+id/progress"
+                      style="?android:attr/progressBarStyleHorizontal"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="20dp"
+                      android:visibility="gone" />
+
+                  <TextView
+                      android:id="@+id/tvStatus"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="10dp"
+                      android:textSize="16sp" />
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnCancel"
+                      style="?attr/materialButtonOutlinedStyle"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="10dp"
+                      android:text="Cancel"
+                      android:visibility="gone" />
+              </LinearLayout>
+          </ScrollView>
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/res/values/strings.xml')
+          cat > 'app/src/main/res/values/strings.xml' <<'CCEOF'
+          <resources>
+              <string name="app_name">My Clip Cutter</string>
+          </resources>
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/res/values/themes.xml')
+          cat > 'app/src/main/res/values/themes.xml' <<'CCEOF'
+          <resources>
+              <style name="Theme.ClipCutter" parent="Theme.Material3.Light.NoActionBar" />
+          </resources>
+          CCEOF
+          mkdir -p $(dirname 'build.gradle.kts')
+          cat > 'build.gradle.kts' <<'CCEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          CCEOF
+          mkdir -p $(dirname 'gradle.properties')
+          cat > 'gradle.properties' <<'CCEOF'
+          org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          CCEOF
+          mkdir -p $(dirname 'settings.gradle.kts')
+          cat > 'settings.gradle.kts' <<'CCEOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MyClipCutter"
+          include(":app")
+          CCEOF
+      - name: Build debug APK
+        working-directory: _proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClipCutter-APK
+          path: _proj/app/build/outputs/apk/debug/app-debug.apk
