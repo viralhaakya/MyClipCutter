@@ -49,12 +49,16 @@ jobs:
               implementation("androidx.appcompat:appcompat:1.7.0")
               implementation("com.google.android.material:material:1.12.0")
               implementation("androidx.documentfile:documentfile:1.0.1")
+              implementation("androidx.work:work-runtime-ktx:2.9.1")
           }
           CCEOF
           mkdir -p $(dirname 'app/src/main/AndroidManifest.xml')
           cat > 'app/src/main/AndroidManifest.xml' <<'CCEOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
               <application
                   android:allowBackup="true"
                   android:label="@string/app_name"
@@ -224,6 +228,10 @@ jobs:
               private lateinit var toggleUnit: MaterialButtonToggleGroup
               private lateinit var progress: ProgressBar
               private lateinit var tvStatus: TextView
+              private lateinit var etIgId: EditText
+              private lateinit var etIgToken: EditText
+              private lateinit var btnIgSave: Button
+              private lateinit var tvIg: TextView
 
               private var videos: List<android.net.Uri> = emptyList()
               private var outTree: android.net.Uri? = null
@@ -295,6 +303,14 @@ jobs:
                   toggleUnit = findViewById(R.id.toggleUnit)
                   progress = findViewById(R.id.progress)
                   tvStatus = findViewById(R.id.tvStatus)
+                  etIgId = findViewById(R.id.etIgId)
+                  etIgToken = findViewById(R.id.etIgToken)
+                  btnIgSave = findViewById(R.id.btnIgSave)
+                  tvIg = findViewById(R.id.tvIg)
+                  etIgId.setText(prefs.getString("ig_id", ""))
+                  etIgToken.setText(prefs.getString("ig_token", ""))
+                  tvIg.text = if (igConnected()) "Saved. Tap the button to test." else "Not connected yet."
+                  btnIgSave.setOnClickListener { saveAndTestIg() }
 
                   etDuration.setText(prefs.getString("dur", "1"))
                   etName.setText(prefs.getString("name", "Funny"))
@@ -343,17 +359,51 @@ jobs:
                   btnQueue.setOnClickListener { showQueue() }
               }
 
+              private fun igConnected(): Boolean =
+                  !prefs.getString("ig_id", "").isNullOrBlank() && !prefs.getString("ig_token", "").isNullOrBlank()
+
+              private fun saveAndTestIg() {
+                  val id = etIgId.text.toString().trim()
+                  val tok = etIgToken.text.toString().trim()
+                  if (id.isEmpty() || tok.isEmpty()) { toast("Enter account ID and token"); return }
+                  prefs.edit().putString("ig_id", id).putString("ig_token", tok).apply()
+                  tvIg.text = "Testing..."
+                  Thread {
+                      val msg = try {
+                          val j = Meta.get("https://graph.facebook.com/${Meta.V}/$id?fields=username", tok)
+                          "Connected: @" + j.optString("username", "?")
+                      } catch (e: Exception) {
+                          "Failed: ${e.message}"
+                      }
+                      runOnUiThread { tvIg.text = msg }
+                  }.start()
+              }
+
+              /** Saves clips to the queue and schedules their uploads. Returns true if Instagram is connected. */
+              private fun commitQueue(items: List<QItem>): Boolean {
+                  if (items.isEmpty()) return igConnected()
+                  QueueStore.append(this, items)
+                  val ok = igConnected()
+                  if (ok) items.forEach { Scheduler.enqueue(this, it) }
+                  return ok
+              }
+
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
 
               private fun showQueue() {
                   val items = QueueStore.load(this)
                   val text = if (items.isEmpty()) "Queue is empty." else items.mapIndexed { i, q ->
-                      "${i + 1}. ${q.caption}\n    ${fmtWhen(q.at)}  -  ${q.status}"
+                      val err = if (q.error.isNotEmpty()) "\n    ${q.error}" else ""
+                      "${i + 1}. ${q.caption}\n    ${fmtWhen(q.at)}  -  ${q.status}$err"
                   }.joinToString("\n\n")
                   AlertDialog.Builder(this)
                       .setTitle("Upload queue (${items.size})")
                       .setMessage(text)
                       .setPositiveButton("OK", null)
+                      .setNeutralButton("Retry") { _, _ ->
+                          if (!igConnected()) toast("Connect Instagram first")
+                          else toast("Scheduled ${Scheduler.enqueueAll(this)} clips")
+                      }
                       .setNegativeButton("Clear all") { _, _ ->
                           QueueStore.clear(this)
                           toast("Queue cleared")
@@ -447,16 +497,17 @@ jobs:
                                   }
                               }
                           }
-                          if (queued.isNotEmpty()) QueueStore.append(this, queued)
+                          val connected = commitQueue(queued)
                           val extra = if (queued.isNotEmpty())
-                              "\nQueued ${queued.size} clips. First: ${fmtWhen(queued.first().at)}\nLast: ${fmtWhen(queued.last().at)}"
+                              "\nQueued ${queued.size} clips. First: ${fmtWhen(queued.first().at)}\nLast: ${fmtWhen(queued.last().at)}" +
+                                  (if (connected) "\nUploads are scheduled." else "\nInstagram not connected: connect it, then tap Retry in the queue.")
                           else ""
                           runOnUiThread {
                               tvStatus.text = "Done! Created $made clips\nFolder: ${dir.name}\nTime: ${fmt(SystemClock.elapsedRealtime() - t0)}$extra"
                           }
                       } catch (e: InterruptedException) {
                           current?.delete()
-                          if (queued.isNotEmpty()) QueueStore.append(this, queued)
+                          commitQueue(queued)
                           runOnUiThread { tvStatus.text = "Cancelled" + if (queued.isNotEmpty()) " (finished clips were queued)" else "" }
                       } catch (e: Exception) {
                           current?.delete()
@@ -468,6 +519,82 @@ jobs:
                           }
                       }
                   }.start()
+              }
+          }
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/java/com/sandhu/clipcutter/Meta.kt')
+          cat > 'app/src/main/java/com/sandhu/clipcutter/Meta.kt' <<'CCEOF'
+          package com.sandhu.clipcutter
+
+          import android.content.Context
+          import android.net.Uri
+          import org.json.JSONObject
+          import java.net.HttpURLConnection
+          import java.net.URL
+          import java.net.URLEncoder
+
+          class MetaException(msg: String) : Exception(msg)
+
+          /** Small helper for Meta (Facebook/Instagram) Graph API calls. */
+          object Meta {
+              const val V = "v26.0"
+
+              private fun errorText(j: JSONObject, code: Int, raw: String): String {
+                  j.optJSONObject("error")?.let {
+                      return it.optString("message", "error") + " (code " + it.optInt("code") + ")"
+                  }
+                  j.optJSONObject("debug_info")?.let { return it.optString("message", "upload failed") }
+                  return "HTTP $code " + raw.take(200)
+              }
+
+              private fun parse(conn: HttpURLConnection): JSONObject {
+                  val code = conn.responseCode
+                  val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                  val raw = stream?.bufferedReader()?.use { it.readText() } ?: ""
+                  val j = try { JSONObject(raw) } catch (_: Exception) { JSONObject() }
+                  val bad = code !in 200..299 || j.has("error") || j.has("debug_info") ||
+                      (j.has("success") && !j.optBoolean("success", true))
+                  if (bad) throw MetaException(errorText(j, code, raw))
+                  return j
+              }
+
+              fun get(url: String, token: String): JSONObject {
+                  val conn = URL(url).openConnection() as HttpURLConnection
+                  conn.requestMethod = "GET"
+                  conn.connectTimeout = 30000
+                  conn.readTimeout = 60000
+                  conn.setRequestProperty("Authorization", "Bearer $token")
+                  return parse(conn)
+              }
+
+              fun postForm(url: String, params: Map<String, String>, token: String): JSONObject {
+                  val conn = URL(url).openConnection() as HttpURLConnection
+                  conn.requestMethod = "POST"
+                  conn.doOutput = true
+                  conn.connectTimeout = 30000
+                  conn.readTimeout = 60000
+                  conn.setRequestProperty("Authorization", "Bearer $token")
+                  conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
+                  val body = params.entries.joinToString("&") {
+                      URLEncoder.encode(it.key, "UTF-8") + "=" + URLEncoder.encode(it.value, "UTF-8")
+                  }
+                  conn.outputStream.use { it.write(body.toByteArray()) }
+                  return parse(conn)
+              }
+
+              fun uploadFile(ctx: Context, uploadUrl: String, token: String, fileUri: Uri, size: Long) {
+                  val conn = URL(uploadUrl).openConnection() as HttpURLConnection
+                  conn.requestMethod = "POST"
+                  conn.doOutput = true
+                  conn.setFixedLengthStreamingMode(size)
+                  conn.connectTimeout = 30000
+                  conn.readTimeout = 300000
+                  conn.setRequestProperty("Authorization", "OAuth $token")
+                  conn.setRequestProperty("offset", "0")
+                  conn.setRequestProperty("file_size", size.toString())
+                  val input = ctx.contentResolver.openInputStream(fileUri) ?: throw MetaException("Cannot open clip file")
+                  input.use { ins -> conn.outputStream.use { out -> ins.copyTo(out, 256 * 1024) } }
+                  parse(conn)
               }
           }
           CCEOF
@@ -485,13 +612,17 @@ jobs:
               val name: String,
               val caption: String,
               val at: Long,
-              val status: String = "pending"
+              val status: String = "pending",
+              val container: String = "",
+              val tries: Int = 0,
+              val error: String = ""
           )
 
-          /** Saves the upload queue (clips + caption + scheduled time) on the phone. */
+          /** Saves the upload queue (clips + caption + scheduled time + status) on the phone. */
           object QueueStore {
               private fun file(ctx: Context) = File(ctx.filesDir, "queue.json")
 
+              @Synchronized
               fun load(ctx: Context): List<QItem> {
                   val f = file(ctx)
                   if (!f.exists()) return emptyList()
@@ -501,7 +632,8 @@ jobs:
                           val o = arr.getJSONObject(it)
                           QItem(
                               o.getString("uri"), o.getString("name"), o.getString("caption"),
-                              o.getLong("at"), o.optString("status", "pending")
+                              o.getLong("at"), o.optString("status", "pending"),
+                              o.optString("container", ""), o.optInt("tries", 0), o.optString("error", "")
                           )
                       }
                   } catch (_: Exception) {
@@ -509,6 +641,7 @@ jobs:
                   }
               }
 
+              @Synchronized
               fun save(ctx: Context, items: List<QItem>) {
                   val arr = JSONArray()
                   items.forEach {
@@ -516,15 +649,163 @@ jobs:
                           JSONObject()
                               .put("uri", it.uri).put("name", it.name).put("caption", it.caption)
                               .put("at", it.at).put("status", it.status)
+                              .put("container", it.container).put("tries", it.tries).put("error", it.error)
                       )
                   }
                   file(ctx).writeText(arr.toString())
               }
 
+              @Synchronized
               fun append(ctx: Context, add: List<QItem>) = save(ctx, load(ctx) + add)
 
+              @Synchronized
+              fun find(ctx: Context, uri: String): QItem? = load(ctx).firstOrNull { it.uri == uri }
+
+              @Synchronized
+              fun update(ctx: Context, uri: String, f: (QItem) -> QItem) {
+                  save(ctx, load(ctx).map { if (it.uri == uri) f(it) else it })
+              }
+
+              @Synchronized
               fun clear(ctx: Context) {
                   file(ctx).delete()
+              }
+          }
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/java/com/sandhu/clipcutter/UploadWorker.kt')
+          cat > 'app/src/main/java/com/sandhu/clipcutter/UploadWorker.kt' <<'CCEOF'
+          package com.sandhu.clipcutter
+
+          import android.content.Context
+          import android.net.Uri
+          import androidx.work.Constraints
+          import androidx.work.ExistingWorkPolicy
+          import androidx.work.NetworkType
+          import androidx.work.OneTimeWorkRequestBuilder
+          import androidx.work.WorkManager
+          import androidx.work.Worker
+          import androidx.work.WorkerParameters
+          import androidx.work.workDataOf
+          import java.io.IOException
+          import java.util.concurrent.TimeUnit
+
+          object Scheduler {
+              private fun schedule(ctx: Context, name: String, uri: String, delayMs: Long) {
+                  val req = OneTimeWorkRequestBuilder<UploadWorker>()
+                      .setInitialDelay(delayMs.coerceAtLeast(0), TimeUnit.MILLISECONDS)
+                      .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+                      .setInputData(workDataOf("uri" to uri))
+                      .build()
+                  WorkManager.getInstance(ctx).enqueueUniqueWork(name, ExistingWorkPolicy.REPLACE, req)
+              }
+
+              /** Schedule the upload of one clip at its planned time. */
+              fun enqueue(ctx: Context, item: QItem) {
+                  schedule(ctx, "ig_" + item.uri.hashCode(), item.uri, item.at - System.currentTimeMillis())
+              }
+
+              /** Re-check a clip that Instagram is still processing. */
+              fun enqueueCheck(ctx: Context, uri: String, delayMs: Long) {
+                  schedule(ctx, "ig_chk_" + uri.hashCode(), uri, delayMs)
+              }
+
+              /** Re-schedule everything that is not posted yet. Returns how many. */
+              fun enqueueAll(ctx: Context): Int {
+                  var n = 0
+                  for (q in QueueStore.load(ctx)) {
+                      if (q.status == "posted") continue
+                      if (q.status == "failed" || q.status == "uploading") {
+                          QueueStore.update(ctx, q.uri) { it.copy(status = "pending", error = "", tries = 0) }
+                      }
+                      enqueue(ctx, q)
+                      n++
+                  }
+                  return n
+              }
+          }
+
+          class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params) {
+
+              override fun doWork(): Result {
+                  val uri = inputData.getString("uri") ?: return Result.failure()
+                  val item = QueueStore.find(applicationContext, uri) ?: return Result.success()
+                  val cfg = applicationContext.getSharedPreferences("cfg", Context.MODE_PRIVATE)
+                  val igId = (cfg.getString("ig_id", "") ?: "").trim()
+                  val token = (cfg.getString("ig_token", "") ?: "").trim()
+                  if (igId.isEmpty() || token.isEmpty()) {
+                      fail(uri, "Instagram not connected")
+                      return Result.failure()
+                  }
+                  return try {
+                      when (item.status) {
+                          "posted" -> Result.success()
+                          "processing" -> checkAndPublish(item, igId, token)
+                          else -> startUpload(item, igId, token)
+                      }
+                  } catch (e: IOException) {
+                      if (runAttemptCount < 5) {
+                          Result.retry()
+                      } else {
+                          fail(uri, "Network: " + e.message)
+                          Result.failure()
+                      }
+                  } catch (e: Exception) {
+                      fail(uri, e.message ?: "Unknown error")
+                      Result.failure()
+                  }
+              }
+
+              private fun fail(uri: String, msg: String) {
+                  QueueStore.update(applicationContext, uri) { it.copy(status = "failed", error = msg) }
+              }
+
+              private fun startUpload(item: QItem, igId: String, token: String): Result {
+                  val ctx = applicationContext
+                  QueueStore.update(ctx, item.uri) { it.copy(status = "uploading", error = "") }
+                  val fileUri = Uri.parse(item.uri)
+                  val size = ctx.contentResolver.openFileDescriptor(fileUri, "r")?.use { it.statSize }
+                      ?: throw MetaException("Cannot open clip file")
+
+                  val c = Meta.postForm(
+                      "https://graph.facebook.com/${Meta.V}/$igId/media",
+                      mapOf("media_type" to "REELS", "upload_type" to "resumable", "caption" to item.caption),
+                      token
+                  )
+                  val cid = c.getString("id")
+                  val upUri = c.optString("uri", "").ifEmpty { "https://rupload.facebook.com/ig-api-upload/${Meta.V}/$cid" }
+                  Meta.uploadFile(ctx, upUri, token, fileUri, size)
+
+                  QueueStore.update(ctx, item.uri) { it.copy(status = "processing", container = cid, tries = 0) }
+                  Scheduler.enqueueCheck(ctx, item.uri, 60_000)
+                  return Result.success()
+              }
+
+              private fun checkAndPublish(item: QItem, igId: String, token: String): Result {
+                  val ctx = applicationContext
+                  val j = Meta.get(
+                      "https://graph.facebook.com/${Meta.V}/${item.container}?fields=status_code,status",
+                      token
+                  )
+                  when (val code = j.optString("status_code")) {
+                      "FINISHED" -> {
+                          Meta.postForm(
+                              "https://graph.facebook.com/${Meta.V}/$igId/media_publish",
+                              mapOf("creation_id" to item.container),
+                              token
+                          )
+                          QueueStore.update(ctx, item.uri) { it.copy(status = "posted", error = "") }
+                      }
+                      "ERROR", "EXPIRED" -> fail(item.uri, "Instagram: $code " + j.optString("status"))
+                      else -> {
+                          if (item.tries >= 40) {
+                              fail(item.uri, "Instagram processing timed out")
+                          } else {
+                              QueueStore.update(ctx, item.uri) { it.copy(tries = it.tries + 1) }
+                              Scheduler.enqueueCheck(ctx, item.uri, 60_000)
+                          }
+                      }
+                  }
+                  return Result.success()
               }
           }
           CCEOF
@@ -758,6 +1039,57 @@ jobs:
                       android:layout_marginTop="10dp"
                       android:text="Cancel"
                       android:visibility="gone" />
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="28dp"
+                      android:text="Instagram connection"
+                      android:textSize="18sp"
+                      android:textStyle="bold" />
+
+                  <com.google.android.material.textfield.TextInputLayout
+                      style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:hint="Instagram account ID">
+
+                      <com.google.android.material.textfield.TextInputEditText
+                          android:id="@+id/etIgId"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:inputType="number" />
+                  </com.google.android.material.textfield.TextInputLayout>
+
+                  <com.google.android.material.textfield.TextInputLayout
+                      style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:hint="Page access token">
+
+                      <com.google.android.material.textfield.TextInputEditText
+                          android:id="@+id/etIgToken"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:inputType="textNoSuggestions"
+                          android:maxLines="3" />
+                  </com.google.android.material.textfield.TextInputLayout>
+
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnIgSave"
+                      style="?attr/materialButtonOutlinedStyle"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="8dp"
+                      android:text="Save &amp; test connection" />
+
+                  <TextView
+                      android:id="@+id/tvIg"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp" />
+
                   <com.google.android.material.button.MaterialButton
                       android:id="@+id/btnQueue"
                       style="?attr/materialButtonOutlinedStyle"
