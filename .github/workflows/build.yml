@@ -180,22 +180,27 @@ jobs:
           cat > 'app/src/main/java/com/sandhu/clipcutter/MainActivity.kt' <<'CCEOF'
           package com.sandhu.clipcutter
 
+          import android.app.DatePickerDialog
+          import android.app.TimePickerDialog
           import android.content.Intent
           import android.os.Bundle
           import android.os.SystemClock
           import android.view.View
           import android.view.WindowManager
           import android.widget.Button
+          import android.widget.CheckBox
           import android.widget.EditText
           import android.widget.ProgressBar
           import android.widget.TextView
           import android.widget.Toast
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import androidx.core.net.toUri
           import androidx.documentfile.provider.DocumentFile
           import com.google.android.material.button.MaterialButtonToggleGroup
           import java.text.SimpleDateFormat
+          import java.util.Calendar
           import java.util.Date
           import java.util.Locale
           import kotlin.math.ceil
@@ -207,8 +212,15 @@ jobs:
               private lateinit var btnFolder: Button
               private lateinit var btnStart: Button
               private lateinit var btnCancel: Button
+              private lateinit var btnQueue: Button
+              private lateinit var btnDate: Button
+              private lateinit var btnTime: Button
               private lateinit var etDuration: EditText
               private lateinit var etName: EditText
+              private lateinit var etTitle: EditText
+              private lateinit var etGap: EditText
+              private lateinit var cbSchedule: CheckBox
+              private lateinit var schedBox: View
               private lateinit var toggleUnit: MaterialButtonToggleGroup
               private lateinit var progress: ProgressBar
               private lateinit var tvStatus: TextView
@@ -217,6 +229,14 @@ jobs:
               private var outTree: android.net.Uri? = null
               @Volatile private var cancelled = false
               private val prefs by lazy { getSharedPreferences("cfg", MODE_PRIVATE) }
+
+              private val first: Calendar = Calendar.getInstance().apply {
+                  add(Calendar.DAY_OF_YEAR, 1)
+                  set(Calendar.HOUR_OF_DAY, 19)
+                  set(Calendar.MINUTE, 0)
+                  set(Calendar.SECOND, 0)
+                  set(Calendar.MILLISECOND, 0)
+              }
 
               private val pickVideos =
                   registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { list ->
@@ -248,6 +268,14 @@ jobs:
                   btnFolder.text = "Output folder: " + (DocumentFile.fromTreeUri(this, uri)?.name ?: "selected")
               }
 
+              private fun fmtWhen(ms: Long): String =
+                  SimpleDateFormat("EEE, d MMM yyyy  hh:mm a", Locale.getDefault()).format(Date(ms))
+
+              private fun refreshWhen() {
+                  btnDate.text = SimpleDateFormat("EEE, d MMM yyyy", Locale.getDefault()).format(first.time)
+                  btnTime.text = SimpleDateFormat("hh:mm a", Locale.getDefault()).format(first.time)
+              }
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
@@ -255,14 +283,24 @@ jobs:
                   btnFolder = findViewById(R.id.btnFolder)
                   btnStart = findViewById(R.id.btnStart)
                   btnCancel = findViewById(R.id.btnCancel)
+                  btnQueue = findViewById(R.id.btnQueue)
+                  btnDate = findViewById(R.id.btnDate)
+                  btnTime = findViewById(R.id.btnTime)
                   etDuration = findViewById(R.id.etDuration)
                   etName = findViewById(R.id.etName)
+                  etTitle = findViewById(R.id.etTitle)
+                  etGap = findViewById(R.id.etGap)
+                  cbSchedule = findViewById(R.id.cbSchedule)
+                  schedBox = findViewById(R.id.schedBox)
                   toggleUnit = findViewById(R.id.toggleUnit)
                   progress = findViewById(R.id.progress)
                   tvStatus = findViewById(R.id.tvStatus)
 
                   etDuration.setText(prefs.getString("dur", "1"))
                   etName.setText(prefs.getString("name", "Funny"))
+                  etTitle.setText(prefs.getString("title", ""))
+                  etGap.setText(prefs.getString("gap", "1"))
+                  cbSchedule.isChecked = prefs.getBoolean("sched", true)
                   toggleUnit.check(if (prefs.getBoolean("min", true)) R.id.btnMin else R.id.btnSec)
                   prefs.getString("tree", null)?.let { saved ->
                       val u = saved.toUri()
@@ -270,13 +308,58 @@ jobs:
                       if (ok) setFolder(u)
                   }
 
+                  schedBox.visibility = if (cbSchedule.isChecked) View.VISIBLE else View.GONE
+                  cbSchedule.setOnCheckedChangeListener { _, checked ->
+                      schedBox.visibility = if (checked) View.VISIBLE else View.GONE
+                  }
+                  refreshWhen()
+
+                  btnDate.setOnClickListener {
+                      DatePickerDialog(
+                          this,
+                          { _, y, m, d ->
+                              first.set(y, m, d)
+                              refreshWhen()
+                          },
+                          first.get(Calendar.YEAR), first.get(Calendar.MONTH), first.get(Calendar.DAY_OF_MONTH)
+                      ).show()
+                  }
+                  btnTime.setOnClickListener {
+                      TimePickerDialog(
+                          this,
+                          { _, h, mi ->
+                              first.set(Calendar.HOUR_OF_DAY, h)
+                              first.set(Calendar.MINUTE, mi)
+                              refreshWhen()
+                          },
+                          first.get(Calendar.HOUR_OF_DAY), first.get(Calendar.MINUTE), false
+                      ).show()
+                  }
+
                   btnVideos.setOnClickListener { pickVideos.launch(arrayOf("video/*")) }
                   btnFolder.setOnClickListener { pickFolder.launch(null) }
                   btnStart.setOnClickListener { start() }
                   btnCancel.setOnClickListener { cancelled = true }
+                  btnQueue.setOnClickListener { showQueue() }
               }
 
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+
+              private fun showQueue() {
+                  val items = QueueStore.load(this)
+                  val text = if (items.isEmpty()) "Queue is empty." else items.mapIndexed { i, q ->
+                      "${i + 1}. ${q.caption}\n    ${fmtWhen(q.at)}  -  ${q.status}"
+                  }.joinToString("\n\n")
+                  AlertDialog.Builder(this)
+                      .setTitle("Upload queue (${items.size})")
+                      .setMessage(text)
+                      .setPositiveButton("OK", null)
+                      .setNegativeButton("Clear all") { _, _ ->
+                          QueueStore.clear(this)
+                          toast("Queue cleared")
+                      }
+                      .show()
+              }
 
               private fun setBusy(b: Boolean) {
                   btnStart.isEnabled = !b
@@ -302,9 +385,20 @@ jobs:
                   val clipUs = (num * (if (isMin) 60.0 else 1.0) * 1_000_000).toLong()
                   val base = etName.text.toString().trim().ifEmpty { "Clip" }
                       .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                  val title = etTitle.text.toString().trim()
+                  val gapDays = (etGap.text.toString().toIntOrNull() ?: 1).coerceAtLeast(0)
+                  val schedule = cbSchedule.isChecked
+                  val firstCal = first.clone() as Calendar
+
+                  if (schedule && firstCal.timeInMillis < System.currentTimeMillis()) {
+                      toast("First upload time is in the past. Pick a later time.")
+                      return
+                  }
 
                   prefs.edit().putString("dur", etDuration.text.toString())
-                      .putString("name", etName.text.toString()).putBoolean("min", isMin).apply()
+                      .putString("name", etName.text.toString()).putBoolean("min", isMin)
+                      .putString("title", etTitle.text.toString()).putString("gap", etGap.text.toString())
+                      .putBoolean("sched", schedule).apply()
 
                   cancelled = false
                   setBusy(true)
@@ -315,6 +409,7 @@ jobs:
                   Thread {
                       val t0 = SystemClock.elapsedRealtime()
                       var current: DocumentFile? = null
+                      val queued = ArrayList<QItem>()
                       try {
                           val ts = SimpleDateFormat("yyyy-MM-dd_HH-mm", Locale.US).format(Date())
                           val root = DocumentFile.fromTreeUri(this, tree) ?: error("Cannot open output folder")
@@ -339,6 +434,12 @@ jobs:
                                   }
                                   current = null
                                   made++
+                                  if (schedule) {
+                                      val whenCal = firstCal.clone() as Calendar
+                                      whenCal.add(Calendar.DAY_OF_YEAR, gapDays * (made - 1))
+                                      val caption = if (title.isEmpty()) "Part $made" else "$title – Part $made"
+                                      queued.add(QItem(file.uri.toString(), file.name ?: "clip_$made.mp4", caption, whenCal.timeInMillis))
+                                  }
                                   val m = made
                                   runOnUiThread {
                                       progress.progress = m * 100 / total
@@ -346,12 +447,17 @@ jobs:
                                   }
                               }
                           }
+                          if (queued.isNotEmpty()) QueueStore.append(this, queued)
+                          val extra = if (queued.isNotEmpty())
+                              "\nQueued ${queued.size} clips. First: ${fmtWhen(queued.first().at)}\nLast: ${fmtWhen(queued.last().at)}"
+                          else ""
                           runOnUiThread {
-                              tvStatus.text = "Done! Created $made clips\nFolder: ${dir.name}\nTime: ${fmt(SystemClock.elapsedRealtime() - t0)}"
+                              tvStatus.text = "Done! Created $made clips\nFolder: ${dir.name}\nTime: ${fmt(SystemClock.elapsedRealtime() - t0)}$extra"
                           }
                       } catch (e: InterruptedException) {
                           current?.delete()
-                          runOnUiThread { tvStatus.text = "Cancelled" }
+                          if (queued.isNotEmpty()) QueueStore.append(this, queued)
+                          runOnUiThread { tvStatus.text = "Cancelled" + if (queued.isNotEmpty()) " (finished clips were queued)" else "" }
                       } catch (e: Exception) {
                           current?.delete()
                           runOnUiThread { tvStatus.text = "Error: ${e.message}" }
@@ -362,6 +468,63 @@ jobs:
                           }
                       }
                   }.start()
+              }
+          }
+          CCEOF
+          mkdir -p $(dirname 'app/src/main/java/com/sandhu/clipcutter/QueueStore.kt')
+          cat > 'app/src/main/java/com/sandhu/clipcutter/QueueStore.kt' <<'CCEOF'
+          package com.sandhu.clipcutter
+
+          import android.content.Context
+          import org.json.JSONArray
+          import org.json.JSONObject
+          import java.io.File
+
+          data class QItem(
+              val uri: String,
+              val name: String,
+              val caption: String,
+              val at: Long,
+              val status: String = "pending"
+          )
+
+          /** Saves the upload queue (clips + caption + scheduled time) on the phone. */
+          object QueueStore {
+              private fun file(ctx: Context) = File(ctx.filesDir, "queue.json")
+
+              fun load(ctx: Context): List<QItem> {
+                  val f = file(ctx)
+                  if (!f.exists()) return emptyList()
+                  return try {
+                      val arr = JSONArray(f.readText())
+                      (0 until arr.length()).map {
+                          val o = arr.getJSONObject(it)
+                          QItem(
+                              o.getString("uri"), o.getString("name"), o.getString("caption"),
+                              o.getLong("at"), o.optString("status", "pending")
+                          )
+                      }
+                  } catch (_: Exception) {
+                      emptyList()
+                  }
+              }
+
+              fun save(ctx: Context, items: List<QItem>) {
+                  val arr = JSONArray()
+                  items.forEach {
+                      arr.put(
+                          JSONObject()
+                              .put("uri", it.uri).put("name", it.name).put("caption", it.caption)
+                              .put("at", it.at).put("status", it.status)
+                      )
+                  }
+                  file(ctx).writeText(arr.toString())
+              }
+
+              fun append(ctx: Context, add: List<QItem>) = save(ctx, load(ctx) + add)
+
+              fun clear(ctx: Context) {
+                  file(ctx).delete()
               }
           }
           CCEOF
@@ -479,6 +642,92 @@ jobs:
                           android:text="Funny" />
                   </com.google.android.material.textfield.TextInputLayout>
 
+                  <TextView
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="16dp"
+                      android:text="Reel title (caption)"
+                      android:textStyle="bold" />
+
+                  <com.google.android.material.textfield.TextInputLayout
+                      style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="6dp">
+
+                      <com.google.android.material.textfield.TextInputEditText
+                          android:id="@+id/etTitle"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:inputType="text" />
+                  </com.google.android.material.textfield.TextInputLayout>
+
+                  <CheckBox
+                      android:id="@+id/cbSchedule"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:layout_marginTop="8dp"
+                      android:checked="true"
+                      android:text="Add clips to upload queue (Part 1, Part 2...)" />
+
+                  <LinearLayout
+                      android:id="@+id/schedBox"
+                      android:layout_width="match_parent"
+                      android:layout_height="wrap_content"
+                      android:orientation="vertical">
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="8dp"
+                          android:text="First upload date and time"
+                          android:textStyle="bold" />
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="6dp"
+                          android:orientation="horizontal">
+
+                          <com.google.android.material.button.MaterialButton
+                              android:id="@+id/btnDate"
+                              style="?attr/materialButtonOutlinedStyle"
+                              android:layout_width="0dp"
+                              android:layout_height="56dp"
+                              android:layout_marginEnd="6dp"
+                              android:layout_weight="1" />
+
+                          <com.google.android.material.button.MaterialButton
+                              android:id="@+id/btnTime"
+                              style="?attr/materialButtonOutlinedStyle"
+                              android:layout_width="0dp"
+                              android:layout_height="56dp"
+                              android:layout_marginStart="6dp"
+                              android:layout_weight="1" />
+                      </LinearLayout>
+
+                      <TextView
+                          android:layout_width="wrap_content"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="12dp"
+                          android:text="Gap between clips (days)"
+                          android:textStyle="bold" />
+
+                      <com.google.android.material.textfield.TextInputLayout
+                          style="@style/Widget.Material3.TextInputLayout.OutlinedBox"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="6dp">
+
+                          <com.google.android.material.textfield.TextInputEditText
+                              android:id="@+id/etGap"
+                              android:layout_width="match_parent"
+                              android:layout_height="wrap_content"
+                              android:inputType="number"
+                              android:text="1" />
+                      </com.google.android.material.textfield.TextInputLayout>
+                  </LinearLayout>
+
                   <com.google.android.material.button.MaterialButton
                       android:id="@+id/btnStart"
                       android:layout_width="match_parent"
@@ -509,6 +758,13 @@ jobs:
                       android:layout_marginTop="10dp"
                       android:text="Cancel"
                       android:visibility="gone" />
+                  <com.google.android.material.button.MaterialButton
+                      android:id="@+id/btnQueue"
+                      style="?attr/materialButtonOutlinedStyle"
+                      android:layout_width="match_parent"
+                      android:layout_height="56dp"
+                      android:layout_marginTop="16dp"
+                      android:text="View upload queue" />
               </LinearLayout>
           </ScrollView>
           CCEOF
